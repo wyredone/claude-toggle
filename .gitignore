@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+*.toggle-*
+*.json
+api-key.txt
+.env
+*.log

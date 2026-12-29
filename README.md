@@ -4,6 +4,8 @@ Switch Claude Desktop on Windows between claude.ai and a local Qwen model served
 
 **Switching force-closes Claude Desktop.** Finish running tasks first. Launch from File Explorer so quitting Claude does not take the launcher down with it. Each mode has separate chats and Code sessions.
 
+![Claude Toggle window in sandbox mode](assets/window.png)
+
 ## Setup
 
 Install Python 3 with Tk and the Windows Python launcher. From this directory run

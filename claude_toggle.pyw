@@ -3,6 +3,8 @@
 Run with --sandbox FOLDER to try the buttons without touching Claude or the server.
 """
 import os
+from pathlib import Path
+from PIL import Image, ImageTk
 import queue
 import sys
 import threading
@@ -11,9 +13,14 @@ from tkinter import messagebox, ttk
 
 import core
 
+ASSETS = Path(__file__).resolve().parent / "assets"
+BASE, PANEL, LINE = "#0c1327", "#161f38", "#303c59"
+WHITE, MUTED = "#f3f6ff", "#b6c3dd"
+CORAL, MINT = "#ffab88", "#83e8cd"
+
 CONTEXTS = {"262K (recommended)": 262144, "131K (less GPU memory)": 131072}
 MODES = {"claude": "Claude (claude.ai)", "local": "Local LLM",
-         "other": "Another third-party setup"}
+         "other": "Other gateway"}
 
 
 class App:
@@ -25,64 +32,115 @@ class App:
 
         root.title("Claude Toggle" + (" (sandbox)" if sandbox else ""))
         root.resizable(False, False)
-        frame = ttk.Frame(root, padding=18)
-        frame.grid()
+        root.iconbitmap(default=str(ASSETS / "app.ico"))
+        root.configure(bg=BASE)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.icons = {name: tk.PhotoImage(file=str(ASSETS / f"{name}.png"))
+                      for name in ("cloud", "local", "ready", "stopped", "loading",
+                                   "warning", "switch", "tray")}
+        with Image.open(ASSETS / "app.ico") as icon:
+            self.icons["app"] = ImageTk.PhotoImage(icon.ico.getimage((48, 48)))
+            self.tray_image = icon.ico.getimage((64, 64)).copy()
 
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure("TCheckbutton", background=PANEL, foreground=WHITE,
+                        font=("Segoe UI", 10), indicatorbackground=BASE,
+                        indicatorforeground=BASE, indicatormargin=8, padding=0)
+        style.map("TCheckbutton", background=[("active", PANEL)],
+                  foreground=[("disabled", MUTED)],
+                  indicatorbackground=[("selected", MINT), ("active", LINE)])
+        style.configure("TCombobox", padding=5, arrowcolor=MUTED,
+                        bordercolor=LINE, lightcolor=LINE, darkcolor=LINE,
+                        background=LINE, foreground=WHITE)
+        style.map("TCombobox", fieldbackground=[("readonly", BASE)],
+                  foreground=[("readonly", WHITE)], selectbackground=[("readonly", BASE)],
+                  selectforeground=[("readonly", WHITE)])
+        root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
+
+        def label(parent, text="", color=WHITE, size=10, bold=False, **kwargs):
+            return tk.Label(parent, text=text, bg=parent["bg"], fg=color, bd=0,
+                            font=("Segoe UI", size, "bold" if bold else "normal"), **kwargs)
+
+        frame = tk.Frame(root, bg=BASE, padx=22, pady=20)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        header = tk.Frame(frame, bg=BASE)
+        header.grid(row=0, column=0, sticky="ew")
+        label(header, image=self.icons["app"]).pack(side="left", padx=(0, 12))
+        label(header, root.title(), WHITE, 17, True).pack(side="left")
+
+        status = tk.Frame(frame, bg=PANEL, padx=14, pady=12)
+        status.grid(row=1, column=0, sticky="ew", pady=(18, 12))
+        status.columnconfigure((0, 2), weight=1, uniform="status")
         self.mode_text = tk.StringVar(value="Checking...")
         self.server_text = tk.StringVar(value="Checking...")
-        for row, (label, var) in enumerate((("Claude Desktop is set to:", self.mode_text),
-                                            ("Local server:", self.server_text))):
-            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=2)
-            ttk.Label(frame, textvariable=var, font=("Segoe UI", 10, "bold")).grid(
-                row=row, column=1, sticky="w", padx=(10, 0), pady=2)
+        for col, title, var in ((0, "Desktop mode", self.mode_text),
+                                (2, "Local server", self.server_text)):
+            label(status, title, MUTED, 9).grid(row=0, column=col, sticky="w")
+            field = label(status, textvariable=var, image=self.icons["loading"],
+                          compound="left", bold=True, anchor="w")
+            field.grid(row=1, column=col, sticky="w", pady=(4, 0))
+            if col == 0:
+                self.mode_field = field
+            else:
+                self.server_field = field
+        tk.Frame(status, width=1, bg=LINE).grid(row=0, column=1, rowspan=2,
+                                               sticky="ns", padx=14)
 
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=2, column=0, columnspan=2, sticky="ew", pady=14)
-        buttons.columnconfigure((0, 1), weight=1, uniform="b")
-        style = ttk.Style()
-        style.configure("Big.TButton", font=("Segoe UI", 12), padding=12)
-        self.claude_button = ttk.Button(buttons, text="Use Claude", style="Big.TButton",
-                                        command=self.use_claude)
-        self.local_button = ttk.Button(buttons, text="Use Local LLM", style="Big.TButton",
-                                       command=self.use_local)
-        self.claude_button.grid(row=0, column=0, sticky="ew", padx=(0, 5))
-        self.local_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        buttons = tk.Frame(frame, bg=BASE)
+        buttons.grid(row=2, column=0, sticky="ew")
+        buttons.columnconfigure((0, 1), weight=1, uniform="actions")
+        for col, title, icon, accent, hover, action in (
+                (0, "Use Claude", "cloud", CORAL, "#ffc2ab", self.use_claude),
+                (1, "Use Local LLM", "local", MINT, "#a4f5df", self.use_local)):
+            name = icon + ".TButton"
+            style.configure(name, font=("Segoe UI", 11, "bold"), padding=(16, 12),
+                            background=accent, foreground=BASE, borderwidth=0, relief="flat")
+            style.map(name, background=[("disabled", LINE), ("active", hover)],
+                      foreground=[("disabled", MUTED)])
+            button = ttk.Button(buttons, text="  " + title, image=self.icons[icon],
+                                compound="left", command=action, style=name, cursor="hand2")
+            button.grid(row=0, column=col, sticky="ew", padx=(0, 6) if not col else (6, 0))
 
-        options = ttk.LabelFrame(frame, text="Options", padding=10)
-        options.grid(row=3, column=0, columnspan=2, sticky="ew")
-        ttk.Label(options, text="Local context size:").grid(row=0, column=0, sticky="w")
+        options = tk.Frame(frame, bg=PANEL, padx=15, pady=14)
+        options.grid(row=3, column=0, sticky="ew", pady=(18, 14))
+        options.columnconfigure(1, weight=1)
+        label(options, "Local model", WHITE, 11, True).grid(row=0, column=0, sticky="w")
+        label(options, core.MODEL_LABEL, MUTED, 9).grid(row=0, column=1, sticky="e")
+        tk.Frame(options, height=1, bg=LINE).grid(row=1, column=0, columnspan=2,
+                                                sticky="ew", pady=12)
+        label(options, "Context size").grid(row=2, column=0, sticky="w", padx=(0, 28))
         self.context = tk.StringVar(value=next(iter(CONTEXTS)))
-        ttk.Combobox(options, textvariable=self.context, values=list(CONTEXTS),
-                     state="readonly", width=24).grid(row=0, column=1, sticky="w", padx=8)
+        combo = ttk.Combobox(options, textvariable=self.context, values=list(CONTEXTS),
+                             state="readonly", width=24, font=("Segoe UI", 10))
+        combo.grid(row=2, column=1, sticky="e")
         self.fast = tk.BooleanVar(value=False)
-        ttk.Checkbutton(options, text="Thinking off (quicker local replies)",
-                        variable=self.fast).grid(row=1, column=0, columnspan=2,
-                                                 sticky="w", pady=(8, 0))
         self.stop_server = tk.BooleanVar(value=True)
-        ttk.Checkbutton(options, text="Stop the local server when switching to Claude",
-                        variable=self.stop_server).grid(row=2, column=0, columnspan=2,
-                                                        sticky="w")
+        self.claude_button, self.local_button = buttons.winfo_children()
+        self.controls = [self.claude_button, self.local_button, combo]
+        for row, (title, var) in enumerate((
+                ("Turn off thinking for faster replies", self.fast),
+                ("Stop the local server when switching to Claude", self.stop_server)), 3):
+            check = ttk.Checkbutton(options, text=title, variable=var, cursor="hand2")
+            check.grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            self.controls.append(check)
 
         self.progress = tk.StringVar(value="Switching closes and reopens Claude Desktop.")
-        ttk.Label(frame, textvariable=self.progress, wraplength=400, justify="left").grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(12, 0))
-
+        footer = tk.Frame(frame, bg=BASE)
+        footer.grid(row=4, column=0, sticky="ew")
+        self.notice = label(footer, image=self.icons["switch"])
+        self.notice.pack(side="left", padx=(0, 8))
+        label(footer, textvariable=self.progress, color=MUTED, size=9,
+              wraplength=360, justify="left").pack(side="left")
         self.tray = None
-        self.setup_tray(frame)
+        self.setup_tray(header)
         self.poll_messages()
         self.refresh_status()
 
-    def setup_tray(self, frame):
+    def setup_tray(self, header):
         try:
             import pystray
-            from PIL import Image, ImageDraw
-            image = Image.new("RGBA", (64, 64))
-            draw = ImageDraw.Draw(image)
-            draw.rounded_rectangle((1, 1, 62, 62), radius=14, fill="#193447")
-            draw.polygon([(10, 20), (39, 20), (39, 12), (55, 25),
-                          (39, 36), (39, 29), (10, 29)], fill="#f6ac77")
-            draw.polygon([(54, 44), (25, 44), (25, 52), (9, 39),
-                          (25, 28), (25, 35), (54, 35)], fill="#77e3cf")
 
             def item(label, action, default=False):
                 return pystray.MenuItem(label, lambda: self.messages.put(("tray", action)),
@@ -92,15 +150,16 @@ class App:
                                 item("Use Claude", self.use_claude),
                                 item("Use Local LLM", self.use_local),
                                 item("Exit", self.quit))
-            self.tray = pystray.Icon("ClaudeToggle", image, self.root.title(), menu)
+            self.tray = pystray.Icon("ClaudeToggle", self.tray_image, self.root.title(), menu)
             self.tray.run_detached()
         except Exception:
             self.tray = None
             self.progress.set("Tray unavailable. Check requirements.txt.")
             return
-        ttk.Button(frame, text="Hide to tray", command=self.root.withdraw).grid(
-            row=5, column=1, sticky="e", pady=(8, 0))
-        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        tk.Button(header, text="  Hide to tray", image=self.icons["tray"], compound="left",
+                  bg=BASE, fg=MUTED, activebackground=PANEL, activeforeground=WHITE,
+                  relief="flat", bd=0, cursor="hand2", font=("Segoe UI", 9),
+                  command=self.root.withdraw).pack(side="right", padx=(16, 0))
 
     def show(self):
         self.root.deiconify()
@@ -126,12 +185,18 @@ class App:
             elif kind == "progress":
                 self.progress.set(value)
             elif kind == "status":
-                self.mode_text.set(value[0])
-                self.server_text.set(value[1])
+                mode, server, state = value
+                self.mode_text.set("  " + mode)
+                self.server_text.set("  " + server)
+                icon = {MODES["claude"]: "cloud", MODES["local"]: "local",
+                        MODES["other"]: "switch"}.get(mode, "warning")
+                self.mode_field.configure(image=self.icons[icon])
+                self.server_field.configure(image=self.icons[state])
                 self.checking = False
                 if self.tray:
                     self.tray.title = f"{self.root.title()} - {value[0]} - {value[1]}"
             elif kind == "error":
+                self.notice.configure(image=self.icons["warning"])
                 self.progress.set("The switch did not finish.")
                 messagebox.showerror("Claude Toggle", value, parent=self.root)
             elif kind == "finished":
@@ -143,7 +208,7 @@ class App:
         try:
             mode = MODES[self.config.mode()]
         except (core.ToggleError, OSError, ValueError):
-            mode = "Unknown (settings unreadable)"
+            mode = "Settings unreadable"
         try:
             state, context = self.system.server_status()
             server = {"ready": "Running", "loading": "Loading...",
@@ -151,8 +216,8 @@ class App:
             if context:
                 server += f" ({context // 1024}K context)"
         except Exception:
-            server = "Unknown"
-        self.messages.put(("status", (mode, server)))
+            server, state = "Unknown", "warning"
+        self.messages.put(("status", (mode, server, state)))
 
     def check_status(self):
         if not self.checking:
@@ -165,7 +230,7 @@ class App:
 
     def set_busy(self, busy):
         self.busy = busy
-        for button in (self.claude_button, self.local_button):
+        for button in self.controls:
             button.state(["disabled" if busy else "!disabled"])
 
     def confirm(self, target):
@@ -177,6 +242,7 @@ class App:
 
     def run(self, task):
         self.set_busy(True)
+        self.notice.configure(image=self.icons["switch"])
 
         def work():
             try:

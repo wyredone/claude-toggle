@@ -6,17 +6,44 @@ Switch Claude Desktop on Windows between claude.ai and a local Qwen model served
 
 ![Claude Toggle window in sandbox mode](assets/window.png)
 
+## Recommended models
+
+These are recommendations for an RTX 3090 and Tesla P40 with 24 GiB each. The context targets are estimates. Hardware performance, tool use and Claude Desktop compatibility have not been benchmarked for these presets.
+
+| Preset | Model | GGUF | Download | Auto context target |
+| --- | --- | --- | ---: | ---: |
+| Fast | Qwen3.5 9B | Q8_0 | 9.5 GB | 128K |
+| Coding | Qwen3-Coder 30B-A3B Instruct | Q4_K_M | 18.6 GB | 32K |
+| Reasoning | Qwen3.6 27B | Q4_K_M | 16.8 GB | 64K |
+| Balanced | Qwen3.6 35B-A3B | UD-Q4_K_M | 22.1 GB | 32K |
+| High quality | Qwen3.6 35B-A3B | UD-Q6_K | 29.3 GB | 128K |
+| Maximum fidelity | Qwen3.6 35B-A3B | Q8_0 | 36.9 GB | 64K |
+| Cloud | Claude via **Claude Cloud** | — | None | Provider managed |
+
+Choose a local preset under **Recommended models** and click **Download**. Confirm the file, source and space required. The app downloads only the selected GGUF to `C:\LocalAI\models`. Use **Pause** and **Download** to resume. The app checks the SHA-256 from [the pinned Unsloth Hugging Face catalog](models.json) before renaming the partial download. Existing files are never overwritten. For files you supplied yourself, the app only checks the expected size. The separate **Existing Q3** option keeps the original Qwen3.6 35B UD-Q3_K_XL file available without downloading a replacement.
+
+Select **Use Local LLM** to apply the model. The window remembers the last preset from Claude's saved profile. **Claude Cloud** returns to claude.ai without a local download.
+
+### GPU and context
+
+The app polls `llama-server.exe --list-devices` about every five seconds and shows free and total VRAM per CUDA GPU. Check that your llama.cpp build supports both cards, particularly Pascal on the P40. A missing GPU cannot be selected. The cloud button still works without CUDA.
+
+- **Auto** prefers the RTX 3090 at a given context. It favors a single GPU if it can reach at least half the target, then considers splitting layers across cards in proportion to available memory. Select **All GPUs** to force splitting, or pick a specific device.
+- **Auto context** steps down to 8K as needed. A manual choice from 8K through 256K is a fixed request. The estimate includes model bytes, a per-model Q8 cache allowance and 1.5 GiB per GPU for runtime buffers. Actual use varies. If loading fails, try a smaller context.
+- The preview uses current free VRAM. The launch calculation runs again after unloading the previous server. The app checks the context reported by the new server. Shorter contexts may cause long Claude conversations to fail.
+
 ## Setup
 
-Install Python 3 with Tk and the Windows Python launcher. From this directory run
+Install Python 3.11 or later with Tk and the Windows Python launcher. From this directory run
 
     py -3 -m pip install -r requirements.txt
 
 The tool expects the Windows Store version of Claude Desktop and these existing files under `C:\LocalAI`. The local server, model and key are not included.
 
-- `llama.cpp\llama-server.exe` and `models\Qwen3.6-35B-A3B-UD-Q3_K_XL.gguf`
+- `llama.cpp\llama-server.exe` with CUDA, Jinja, Q8 KV cache, layer splitting and Anthropic Messages support.
 - `api-key.txt` containing a single ASCII key. Restrict read access to your Windows account and trusted administrators.
-- `start-llm.cmd` accepting a context size (262144 or 131072) followed by optional `fast`. The script must launch the executable with absolute paths for `-m` and `--api-key-file`, `--host 127.0.0.1 --port 8080`, `-c` followed by the requested context, and `--reasoning off` for fast mode. Leave the console running.
+
+The app starts llama-server directly. Keep its console open. The original `start-llm.cmd` is only used to restore a previous legacy Q3 server during rollback.
 
 Claude Desktop must already have a saved gateway profile with a sealed bearer key for `http://127.0.0.1:8080`. Existing Local Qwen users can reuse their profile. For a new installation, configure the gateway and matching key in Claude Desktop first. If the key changes, update both the local key file and the Local Qwen profile in Claude. The toggle cannot compare the sealed key with the server key.
 
@@ -25,8 +52,10 @@ Claude Desktop must already have a saved gateway profile with a sealed bearer ke
 | Launcher | Action |
 | --- | --- |
 | Claude Toggle.bat | Open the window. Choose **Hide to tray** to keep it available. |
-| Use Local LLM.bat | Start or reuse Qwen. Accepts `--fast` and `--context 131072`. |
+| Use Local LLM.bat | Defaults to existing Q3. Example flags include `--preset balanced --gpu auto --context 32768 --fast`. |
 | Use Claude.bat | Return to claude.ai and release GPU memory unless passed `--keep-server`. |
+
+CLI preset names are `fast`, `coding`, `reasoning`, `balanced`, `quality`, `maximum` and `legacy`. Omit `--context` for automatic sizing. The separate `--fast` flag disables thinking.
 
 Right-click the tray icon to show the window, switch using the window's current options, or exit. Both switches require confirmation. Closing the window exits the toggle.
 
@@ -38,11 +67,11 @@ Right-click the tray icon to show the window, switch using the window's current 
 - A failed switch attempts to restore the previous settings, managed server options and Desktop running state. It cannot recover interrupted work or roll back a power loss. A second launcher cannot switch concurrently.
 - For manual recovery, quit Claude from its tray menu, set `deploymentMode` to `"1p"` in `%LOCALAPPDATA%\Claude-3p\claude_desktop_config.json` and reopen Claude. Changed files have adjacent `.toggle-bak` copies when a previous version existed.
 
-Claude's internal settings and the `claude-local` alias for Qwen are unsupported. The alias avoids the app's model name check. Local mode can still involve network activity. Long sessions may exceed the 131K setting.
+Claude's internal settings and the `claude-local` alias for Qwen are unsupported. The alias avoids the app's model name check. Local mode can still involve network activity.
 
 ## Development
 
 Run these commands on Windows. Use a fresh sandbox directory because sandbox switches write test settings there.
 
-    py -3 test_core.py
+    py -3 -m unittest discover
     pyw -3 claude_toggle.pyw --sandbox some-empty-folder

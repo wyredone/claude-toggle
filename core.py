@@ -7,6 +7,8 @@ Claude Desktop (Windows) reads these from %LOCALAPPDATA%\\Claude-3p:
 This layout is not a public interface, so a Claude update could change it.
 """
 import json
+import models
+from models import MODELS, Settings
 import os
 import http.client
 import mmap
@@ -114,7 +116,7 @@ class ClaudeConfig:
             if profile.get("inferenceProvider", "gateway") != "gateway":
                 raise ToggleError("The local profile belongs to another provider.")
 
-    def use_local(self, api_key):
+    def use_local(self, api_key, label=MODEL_LABEL):
         if not api_key.startswith("__sealed__:v1:"):
             raise ToggleError("Refusing to write an unsealed gateway key.")
         # Read everything first so a damaged file stops the switch before any write.
@@ -131,7 +133,7 @@ class ClaudeConfig:
             "inferenceGatewayBaseUrl": BASE_URL,
             "inferenceGatewayApiKey": api_key,
             "inferenceGatewayAuthScheme": "bearer",
-            "inferenceModels": [{"name": MODEL_ALIAS, "labelOverride": MODEL_LABEL}],
+            "inferenceModels": [{"name": MODEL_ALIAS, "labelOverride": label}],
             "deploymentDisplayName": PROFILE_NAME,
             "desktopHome": "standard",
             "disableDeploymentModeChooser": False,
@@ -174,7 +176,6 @@ class System:
         self.llm_dir = Path(llm_dir)
         self.script = self.llm_dir / "start-llm.cmd"
         self.key_file = self.llm_dir / "api-key.txt"
-        self.model = self.llm_dir / "models" / "Qwen3.6-35B-A3B-UD-Q3_K_XL.gguf"
         self.server_exe = self.llm_dir / "llama.cpp" / "llama-server.exe"
 
     # --- checks ---
@@ -275,17 +276,23 @@ class System:
                 continue
             try:
                 args = proc.cmdline()
+                if "--list-devices" in args:
+                    continue
                 if "--port" in args and args[args.index("--port")+1] != "8080":
                     continue
-                if (Path(args[args.index("-m")+1]) != self.model
+                path = Path(args[args.index("-m")+1])
+                preset = next((key for key in MODELS if models.model_path(self.llm_dir, key) == path), None)
+                if (not preset
                         or args[args.index("--host")+1] != "127.0.0.1"
                         or Path(args[args.index("--api-key-file")+1]) != self.key_file):
                     raise ValueError
                 ctx = int(args[args.index("-c")+1])
                 fast = "--reasoning" in args and args[args.index("--reasoning")+1] == "off"
-                if ctx not in (131072, 262144):
+                devices = args[args.index("--device")+1] if "--device" in args else "legacy"
+                split = args[args.index("--tensor-split")+1] if "--tensor-split" in args else ""
+                if ctx not in models.CONTEXTS or (devices == "legacy" and preset != "legacy"):
                     raise ValueError
-                found.append((proc, (ctx, fast)))
+                found.append((proc, Settings(ctx, fast, preset, devices, split)))
             except psutil.NoSuchProcess:
                 continue
             except (IndexError, ValueError):
@@ -342,32 +349,53 @@ class System:
             except psutil.NoSuchProcess:
                 pass
 
-    def ensure_server(self, context, fast, report, timeout=240):
-        if not self.model.is_file() or not self.server_exe.is_file():
-            raise ToggleError("Local model or llama-server executable missing. Check C:\\LocalAI.")
-        if not self.script.exists():
-            raise ToggleError(f"{self.script} was not found.")
-        if context not in (131072, 262144):
-            raise ToggleError("Unsupported context size.")
+    def command(self, settings):
+        if settings.devices == "legacy":
+            # Rollback of a server started by the original batch file.
+            return ["cmd.exe", "/c", str(self.script), str(settings.context)] + (
+                ["fast"] if settings.fast else [])
+        command = [str(self.server_exe), "-m", str(models.model_path(self.llm_dir, settings.preset)),
+                   "-c", str(settings.context), "--device", settings.devices,
+                   "-ngl", "99", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+                   "-np", "1", "--fit", "off", "--jinja", "--alias", MODEL_ALIAS,
+                   "--host", "127.0.0.1", "--port", "8080", "--api-key-file", str(self.key_file)]
+        if settings.split:
+            command.extend(["--split-mode", "layer", "--tensor-split", settings.split])
+        if settings.fast:
+            command.extend(["--reasoning", "off"])
+        return command
+
+    def ensure_server(self, request, report, timeout=240):
+        if not self.server_exe.is_file():
+            raise ToggleError(f"Missing {self.server_exe}.")
+        if not models.installed(self.llm_dir, request.preset):
+            raise ToggleError("Model missing or wrong size. Download the selected preset first.")
         self.api_key()
         running = self.server_settings()
+        if running and request.devices == "auto" and not request.context and (
+                running.preset == request.preset and running.fast == request.fast
+                and running.devices != "legacy" and running.context == MODELS[request.preset]["context"]):
+            request = running
         process = None
-        if running != (context, fast):
+        if running != request:
+            if running and request.devices != "legacy" and not models.devices(self.server_exe):
+                raise ToggleError("No CUDA device detected. Existing server left running.")
             if running:
                 report("Restarting the local server...")
                 self.stop_server()
             if any(c.laddr.port == 8080 and c.status == psutil.CONN_LISTEN
                    for c in psutil.net_connections("tcp")):
                 raise ToggleError("Another program is already using port 8080.")
-            report("Loading the model...")
-            command = ["cmd.exe", "/c", str(self.script), str(context)]
-            if fast:
-                command.append("fast")
-            process = subprocess.Popen(command, cwd=self.llm_dir, creationflags=NEW_CONSOLE)
+            if request.devices != "legacy" and not request.split:
+                # Measure again after releasing the previous model's allocations.
+                size = models.model_path(self.llm_dir, request.preset).stat().st_size
+                request = models.plan(request, models.devices(self.server_exe), size)
+            report(f"Loading {request.preset} on {request.devices} at {request.context//1024}K...")
+            process = subprocess.Popen(self.command(request), cwd=self.llm_dir, creationflags=NEW_CONSOLE)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self.server_status() == ("ready", context) and self.server_settings() == (context, fast):
-                return
+            if self.server_status() == ("ready", request.context) and self.server_settings() == request:
+                return request
             if process is not None and process.poll() is not None:
                 break
             time.sleep(2)
@@ -401,8 +429,9 @@ class DryRunSystem(System):
     def stop_server(self):
         pass
 
-    def ensure_server(self, context, fast, report, timeout=240):
+    def ensure_server(self, request, report, timeout=240):
         report("Sandbox: the server would be started here.")
+        return request
 
 
 @contextlib.contextmanager
@@ -432,7 +461,7 @@ def switch(config, system, target, settings, stop_server, report):
         snapshot = {}
         try:
             if local:
-                system.ensure_server(*settings, report)
+                settings = system.ensure_server(settings, report)
             report("Closing Claude Desktop...")
             closed = True
             system.stop_claude()
@@ -443,7 +472,7 @@ def switch(config, system, target, settings, stop_server, report):
             if local:
                 if system.credential(config) != credential:
                     raise ToggleError("The gateway credential changed during the switch.")
-                config.use_local(credential)
+                config.use_local(credential, MODELS[settings.preset]["label"] + " (local)")
             else:
                 config.use_claude()
             report("Verifying Claude Desktop startup...")
@@ -453,7 +482,7 @@ def switch(config, system, target, settings, stop_server, report):
             if config.mode() != target or read_json(config.desktop).get("deploymentMode") != expected:
                 raise ToggleError("Claude did not retain the requested mode.")
             if local:
-                system.ensure_server(*settings, report)
+                settings = system.ensure_server(settings, report)
             elif stop_server:
                 system.stop_server()
         except (Exception, KeyboardInterrupt) as failure:
@@ -481,7 +510,7 @@ def switch(config, system, target, settings, stop_server, report):
             def restore_server():
                 if system.server_settings() != previous:
                     if previous:
-                        system.ensure_server(*previous, report)
+                        system.ensure_server(previous, report)
                     else:
                         system.stop_server()
 
@@ -492,11 +521,20 @@ def switch(config, system, target, settings, stop_server, report):
             if errors:
                 raise ToggleError(f"{failure}. Rollback incomplete: " + " / ".join(errors)) from failure
             raise
-        report("Done. Claude Desktop is set to " + ("the local model." if local else "claude.ai."))
+        if local:
+            report(f"Selected {MODELS[settings.preset]['label']}  ·  {settings.devices}  ·  "
+                   + (f"{settings.context//1024}K context" if settings.context else "Auto context"))
+        else:
+            report("Done. Claude Desktop is set to claude.ai.")
 
 
-def switch_to_local(config, system, context, fast, report):
-    switch(config, system, "local", (context, fast), False, report)
+def switch_to_local(config, system, context, fast, report, preset="legacy", gpu="auto"):
+    import re
+    if gpu not in ("auto", "all") and not re.fullmatch(r"CUDA[0-9]+", gpu):
+        raise ToggleError("Choose auto, all or a CUDA device such as CUDA0.")
+    if preset not in MODELS or context not in (0, *models.CONTEXTS):
+        raise ToggleError("Unknown preset or context.")
+    switch(config, system, "local", Settings(context, fast, preset, gpu), False, report)
 
 
 def switch_to_claude(config, system, stop_server, report):

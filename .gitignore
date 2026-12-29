@@ -5,3 +5,4 @@ __pycache__/
 api-key.txt
 .env
 *.log
+!models.json

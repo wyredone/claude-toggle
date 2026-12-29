@@ -30,8 +30,9 @@ class FakeSystem:
     def credential(self, config):
         return "__sealed__:v1:test-key"
 
-    def ensure_server(self, context, fast, report):
+    def ensure_server(self, request, report):
         self._call("server")
+        return request
 
     def stop_claude(self):
         self._call("stop_claude")
@@ -124,11 +125,11 @@ class ToggleTests(unittest.TestCase):
         system = FakeSystem()
         system.desktop_running = Mock(side_effect=[True, False])
         system.start_claude = Mock(side_effect=[core.ToggleError("launch"), None])
-        system.server_settings = Mock(side_effect=[(131072, True), (262144, False)])
-        system.ensure_server = Mock()
+        system.server_settings = Mock(side_effect=[core.Settings(131072, True), core.Settings(262144, False)])
+        system.ensure_server = Mock(side_effect=lambda settings, report: settings)
         with self.assertRaisesRegex(core.ToggleError, "launch"):
             core.switch_to_local(self.config, system, 262144, False, self.say)
-        system.ensure_server.assert_called_with(131072, True, self.say)
+        system.ensure_server.assert_called_with(core.Settings(131072, True), self.say)
         self.assertEqual(system.start_claude.call_count, 2)
         self.assertFalse(self.config.desktop.exists())
 

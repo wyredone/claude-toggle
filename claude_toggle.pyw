@@ -7,18 +7,21 @@ from pathlib import Path
 from PIL import Image, ImageTk
 import queue
 import sys
+import subprocess
 import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 import core
+import models
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 BASE, PANEL, LINE = "#0c1327", "#161f38", "#303c59"
 WHITE, MUTED = "#f3f6ff", "#b6c3dd"
 CORAL, MINT = "#ffab88", "#83e8cd"
 
-CONTEXTS = {"262K (recommended)": 262144, "131K (less GPU memory)": 131072}
+CONTEXTS = {"Auto": 0, **{f"{c//1024}K": c for c in models.CONTEXTS}}
+PRESETS = {k: f"{m['title']}  ·  {m['label']}" for k, m in models.MODELS.items()}
 MODES = {"claude": "Claude (claude.ai)", "local": "Local LLM",
          "other": "Other gateway"}
 
@@ -26,6 +29,9 @@ MODES = {"claude": "Claude (claude.ai)", "local": "Local LLM",
 class App:
     def __init__(self, root, config, system, sandbox=False):
         self.root, self.config, self.system = root, config, system
+        self.sandbox = sandbox
+        self.gpus = []
+        self.cancel = None
         self.messages = queue.Queue()
         self.busy = False
         self.checking = False
@@ -92,7 +98,7 @@ class App:
         buttons.grid(row=2, column=0, sticky="ew")
         buttons.columnconfigure((0, 1), weight=1, uniform="actions")
         for col, title, icon, accent, hover, action in (
-                (0, "Use Claude", "cloud", CORAL, "#ffc2ab", self.use_claude),
+                (0, "Claude Cloud", "cloud", CORAL, "#ffc2ab", self.use_claude),
                 (1, "Use Local LLM", "local", MINT, "#a4f5df", self.use_local)):
             name = icon + ".TButton"
             style.configure(name, font=("Segoe UI", 11, "bold"), padding=(16, 12),
@@ -106,22 +112,58 @@ class App:
         options = tk.Frame(frame, bg=PANEL, padx=15, pady=14)
         options.grid(row=3, column=0, sticky="ew", pady=(18, 14))
         options.columnconfigure(1, weight=1)
-        label(options, "Local model", WHITE, 11, True).grid(row=0, column=0, sticky="w")
-        label(options, core.MODEL_LABEL, MUTED, 9).grid(row=0, column=1, sticky="e")
-        tk.Frame(options, height=1, bg=LINE).grid(row=1, column=0, columnspan=2,
+        self.claude_button, self.local_button = buttons.winfo_children()
+        self.controls = [self.claude_button, self.local_button]
+        label(options, "Recommended models", WHITE, 11, True).grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        self.file_status = label(options, color=MUTED, size=9)
+        self.file_status.grid(row=0, column=1, sticky="e")
+        default = "balanced"
+        if not sandbox:
+            if models.installed(system.llm_dir, "legacy"):
+                default = "legacy"
+            try:
+                saved = core.read_json(config.profile).get("inferenceModels", [])
+                if saved and isinstance(saved, list) and isinstance(saved[0], dict):
+                    for key, model in models.MODELS.items():
+                        if saved[0].get("labelOverride") == model["label"] + " (local)":
+                            default = key
+            except (core.ToggleError, OSError, ValueError):
+                pass
+        self.preset = tk.StringVar(value=PRESETS[default])
+        self.gpu = tk.StringVar(value="Auto")
+        self.context = tk.StringVar(value="Auto")
+
+        def picker(var, values, row, col, width):
+            box = ttk.Combobox(options, textvariable=var, values=list(values),
+                               state="readonly", width=width, font=("Segoe UI", 10))
+            box.grid(row=row, column=col, sticky="ew", pady=(7, 0))
+            box.bind("<<ComboboxSelected>>", self.update_plan)
+            self.controls.append(box)
+            return box
+
+        self.selector = picker(self.preset, PRESETS.values(), 1, 0, 40)
+        self.download_btn = tk.Button(options, text="Download", bg=LINE, fg=MINT,
+                activebackground=BASE, activeforeground=WHITE, disabledforeground=MUTED,
+                relief="flat", bd=0, font=("Segoe UI", 10, "bold"), padx=12,
+                cursor="hand2", command=self.download)
+        self.download_btn.grid(row=1, column=1, sticky="nsew", padx=(10, 0), pady=(7, 0))
+        tk.Frame(options, height=1, bg=LINE).grid(row=2, column=0, columnspan=2,
                                                 sticky="ew", pady=12)
-        label(options, "Context size").grid(row=2, column=0, sticky="w", padx=(0, 28))
-        self.context = tk.StringVar(value=next(iter(CONTEXTS)))
-        combo = ttk.Combobox(options, textvariable=self.context, values=list(CONTEXTS),
-                             state="readonly", width=24, font=("Segoe UI", 10))
-        combo.grid(row=2, column=1, sticky="e")
+        label(options, "GPU selection", MUTED, 9).grid(row=3, column=0, sticky="w")
+        label(options, "Context", MUTED, 9).grid(row=3, column=1, sticky="w", padx=(10, 0))
+        self.gpu_picker = picker(self.gpu, ["Auto", "All GPUs"], 4, 0, 24)
+        picker(self.context, CONTEXTS, 4, 1, 10).grid_configure(padx=(10, 0))
+        self.vram = label(options, "Checking CUDA devices...", MUTED, 9, justify="left")
+        self.vram.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.estimate = label(options, color=MINT, size=9, wraplength=425, justify="left")
+        self.estimate.grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.fast = tk.BooleanVar(value=False)
         self.stop_server = tk.BooleanVar(value=True)
-        self.claude_button, self.local_button = buttons.winfo_children()
-        self.controls = [self.claude_button, self.local_button, combo]
+        self.update_plan()
         for row, (title, var) in enumerate((
                 ("Turn off thinking for faster replies", self.fast),
-                ("Stop the local server when switching to Claude", self.stop_server)), 3):
+                ("Stop the local server when switching to Claude", self.stop_server)), 7):
             check = ttk.Checkbutton(options, text=title, variable=var, cursor="hand2")
             check.grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
             self.controls.append(check)
@@ -137,6 +179,55 @@ class App:
         self.setup_tray(header)
         self.poll_messages()
         self.refresh_status()
+
+    def selection(self):
+        key = next(k for k, name in PRESETS.items() if name == self.preset.get())
+        gpu = {"Auto": "auto", "All GPUs": "all"}.get(self.gpu.get(), self.gpu.get().split()[0])
+        return key, gpu, CONTEXTS[self.context.get()]
+
+    def update_plan(self, event=None):
+        key, gpu, context = self.selection()
+        model = models.MODELS[key]
+        present = not self.sandbox and models.installed(self.system.llm_dir, key)
+        size = model.get("size", 0)
+        if present:
+            size = models.model_path(self.system.llm_dir, key).stat().st_size
+        self.file_status.configure(text=f"{size/1e9:.1f} GB" if size else "Local file")
+        if self.cancel is None:
+            self.download_btn.configure(text="Installed" if present else
+                ("Local only" if key == "legacy" else "Download"),
+                state="disabled" if self.busy or present or self.sandbox or key == "legacy" else "normal")
+        if self.sandbox:
+            note = "Sandbox mode  ·  Downloads and hardware checks disabled"
+        elif not size:
+            note = "Existing Q3 file missing. Choose a recommended model."
+        elif self.gpus:
+            try:
+                planned = models.plan(models.Settings(context, False, key, gpu), self.gpus, size)
+                note = f"Estimated  ·  {planned.devices}  ·  {planned.context//1024}K context"
+            except ValueError:
+                note = "No fit with current free VRAM. Rechecked after unload."
+        else:
+            note = f"Recommended context up to {model['context']//1024}K  ·  CUDA required"
+        self.estimate.configure(text=note)
+
+    def download(self):
+        if self.cancel is not None:
+            self.cancel.set()
+            self.download_btn.configure(text="Pausing...", state="disabled")
+            return
+        if self.busy or self.sandbox:
+            return
+        key, _, _ = self.selection()
+        model = models.MODELS[key]
+        if not messagebox.askokcancel("Download recommended model",
+                f"{model['filename']}\n{model['size']/1e9:.2f} GB from Hugging Face\n"
+                f"{model['repo']}\n\nSave to {self.system.llm_dir / 'models'}?",
+                parent=self.root):
+            return
+        self.cancel = threading.Event()
+        self.download_btn.configure(text="Pause", state="normal")
+        self.run(lambda report: models.download(self.system.llm_dir, key, report, self.cancel))
 
     def setup_tray(self, header):
         try:
@@ -167,7 +258,7 @@ class App:
 
     def quit(self):
         if self.busy:
-            self.progress.set("Wait for the switch to finish before exiting.")
+            self.progress.set("Wait for the operation to finish or pause the download.")
             return
         if self.tray:
             self.tray.stop()
@@ -184,6 +275,14 @@ class App:
                     return
             elif kind == "progress":
                 self.progress.set(value)
+            elif kind == "gpus":
+                self.gpus = value
+                choices = ["Auto", "All GPUs"] + [f"{g.device}  {g.name}" for g in value]
+                self.gpu_picker.configure(values=choices)
+                self.vram.configure(text="\n".join(
+                    f"{g.device}  {g.name}    {g.free/1024:.1f} / {g.total/1024:.1f} GiB free"
+                    for g in value) or ("VRAM monitoring disabled" if self.sandbox else "No CUDA devices visible to llama-server"))
+                self.update_plan()
             elif kind == "status":
                 mode, server, state = value
                 self.mode_text.set("  " + mode)
@@ -197,9 +296,10 @@ class App:
                     self.tray.title = f"{self.root.title()} - {value[0]} - {value[1]}"
             elif kind == "error":
                 self.notice.configure(image=self.icons["warning"])
-                self.progress.set("The switch did not finish.")
+                self.progress.set("Download failed." if self.cancel else "The switch did not finish.")
                 messagebox.showerror("Claude Toggle", value, parent=self.root)
             elif kind == "finished":
+                self.cancel = None
                 self.set_busy(False)
                 self.check_status()
         self.root.after(150, self.poll_messages)
@@ -217,6 +317,11 @@ class App:
                 server += f" ({context // 1024}K context)"
         except Exception:
             server, state = "Unknown", "warning"
+        try:
+            gpus = [] if self.sandbox else models.devices(self.system.server_exe)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            gpus = []
+        self.messages.put(("gpus", gpus))
         self.messages.put(("status", (mode, server, state)))
 
     def check_status(self):
@@ -230,6 +335,7 @@ class App:
 
     def set_busy(self, busy):
         self.busy = busy
+        self.update_plan()
         for button in self.controls:
             button.state(["disabled" if busy else "!disabled"])
 
@@ -255,10 +361,16 @@ class App:
         threading.Thread(target=work).start()
 
     def use_local(self):
-        if not self.busy and self.confirm("the local LLM"):
-            context, fast = CONTEXTS[self.context.get()], self.fast.get()
+        if self.busy:
+            return
+        key, gpu, context = self.selection()
+        if not self.sandbox and not models.installed(self.system.llm_dir, key):
+            self.progress.set("Download the selected model first or choose an installed preset.")
+            return
+        if self.confirm(self.preset.get()):
+            fast = self.fast.get()
             self.run(lambda report: core.switch_to_local(
-                self.config, self.system, context, fast, report))
+                self.config, self.system, context, fast, report, key, gpu))
 
     def use_claude(self):
         if not self.busy and self.confirm("Claude"):

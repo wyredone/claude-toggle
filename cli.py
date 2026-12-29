@@ -4,12 +4,15 @@ import os
 import sys
 
 import core
+import models
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description="Switch Claude Desktop.")
     parser.add_argument("target", choices=("local", "claude"))
-    parser.add_argument("--context", type=int, choices=(131072, 262144), default=262144,
+    parser.add_argument("--preset", choices=list(models.MODELS), default="legacy")
+    parser.add_argument("--gpu", default="auto", help="auto, all, or a CUDA ID such as CUDA0")
+    parser.add_argument("--context", type=int, choices=models.CONTEXTS, default=0,
                         help="context size for the local server")
     parser.add_argument("--fast", action="store_true", help="local model with thinking off")
     parser.add_argument("--keep-server", action="store_true",
@@ -25,7 +28,7 @@ def main(argv):
         config = core.ClaudeConfig(os.path.join(os.environ["LOCALAPPDATA"], "Claude-3p"))
         system = core.System()
 
-    name = "the local LLM" if args.target == "local" else "Claude (claude.ai)"
+    name = models.MODELS[args.preset]["label"] if args.target == "local" else "Claude (claude.ai)"
     print(f"Switch to {name}?\n")
     print("Claude Desktop will be force-closed and reopened. Anything it is working")
     print("on will stop, including Code sessions and their terminals.\n")
@@ -39,7 +42,7 @@ def main(argv):
 
     try:
         if args.target == "local":
-            core.switch_to_local(config, system, args.context, args.fast, print)
+            core.switch_to_local(config, system, args.context, args.fast, print, args.preset, args.gpu)
         else:
             core.switch_to_claude(config, system, not args.keep_server, print)
     except Exception as e:  # keep the message on screen instead of a traceback

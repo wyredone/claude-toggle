@@ -12,6 +12,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import benchmark
 import core
 import models
 
@@ -31,6 +32,8 @@ class App:
         self.root, self.config, self.system = root, config, system
         self.sandbox = sandbox
         self.gpus = []
+        self.bench_cancel = None
+        self.history = Path(os.environ["LOCALAPPDATA"]) / "ClaudeToggle" / "benchmarks.csv"
         self.cancel = None
         self.messages = queue.Queue()
         self.busy = False
@@ -168,9 +171,21 @@ class App:
             check.grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 0))
             self.controls.append(check)
 
+        tools = tk.Frame(frame, bg=BASE)
+        tools.grid(row=4, column=0, sticky="ew", pady=(0, 12))
+        self.bench_button = tk.Button(tools, text="Benchmark running model", bg=LINE,
+                fg=MINT, activebackground=PANEL, activeforeground=WHITE, relief="flat",
+                font=("Segoe UI", 10, "bold"), cursor="hand2", padx=12, pady=5,
+                command=self.benchmark, state="disabled" if sandbox else "normal")
+        self.bench_button.pack(side="left")
+        self.history_button = tk.Button(tools, text="Open results CSV", bg=BASE, fg=MUTED,
+                activebackground=PANEL, activeforeground=WHITE, relief="flat", cursor="hand2",
+                font=("Segoe UI", 9), command=self.open_history,
+                state="normal" if not sandbox and self.history.exists() else "disabled")
+        self.history_button.pack(side="right")
         self.progress = tk.StringVar(value="Switching closes and reopens Claude Desktop.")
         footer = tk.Frame(frame, bg=BASE)
-        footer.grid(row=4, column=0, sticky="ew")
+        footer.grid(row=5, column=0, sticky="ew")
         self.notice = label(footer, image=self.icons["switch"])
         self.notice.pack(side="left", padx=(0, 8))
         label(footer, textvariable=self.progress, color=MUTED, size=9,
@@ -229,6 +244,36 @@ class App:
         self.download_btn.configure(text="Pause", state="normal")
         self.run(lambda report: models.download(self.system.llm_dir, key, report, self.cancel))
 
+    def open_history(self):
+        try:
+            os.startfile(self.history)
+        except OSError:
+            messagebox.showinfo("Benchmark history", str(self.history), parent=self.root)
+
+    def benchmark(self):
+        if self.bench_cancel is not None:
+            self.bench_cancel.set()
+            self.bench_button.configure(text="Stopping...", state="disabled")
+            return
+        if self.busy or self.sandbox:
+            return
+        if not messagebox.askokcancel("Local speed benchmark",
+                "Test the model currently running on the local server?\n\n"
+                "One warm-up and three timed runs use a fixed prompt. Other requests may "
+                "wait. Leave Claude idle for comparable results.", parent=self.root):
+            return
+        self.bench_cancel = threading.Event()
+        self.bench_button.configure(text="Stop benchmark")
+
+        def task(report):
+            result = benchmark.run(self.config, self.system, self.history, report, self.bench_cancel)
+            if result:
+                self.messages.put(("benchmark", result))
+            else:
+                report("Benchmark stopped. No result saved.")
+
+        self.run(task)
+
     def setup_tray(self, header):
         try:
             import pystray
@@ -258,7 +303,7 @@ class App:
 
     def quit(self):
         if self.busy:
-            self.progress.set("Wait for the operation to finish or pause the download.")
+            self.progress.set("Wait for the operation to finish or stop it first.")
             return
         if self.tray:
             self.tray.stop()
@@ -294,12 +339,26 @@ class App:
                 self.checking = False
                 if self.tray:
                     self.tray.title = f"{self.root.title()} - {value[0]} - {value[1]}"
+            elif kind == "benchmark":
+                self.history_button.configure(state="normal")
+                self.progress.set(f"{value['model']}  ·  {value['generation_tps']} tokens/s")
+                messagebox.showinfo("Benchmark results",
+                    f"{value['model']}  ·  {value['devices']}  ·  {value['context']//1024}K context\n"
+                    f"Median of {value['runs']} runs, 128 output tokens each\n\n"
+                    f"Generation     {value['generation_tps']} tokens/s\n"
+                    f"Prompt processing     {value['prompt_tps']} tokens/s\n"
+                    f"First text     {value['first_text_ms']} ms\n"
+                    f"Total time     {value['elapsed_s']} s\n\nSaved to {self.history}",
+                    parent=self.root)
             elif kind == "error":
                 self.notice.configure(image=self.icons["warning"])
-                self.progress.set("Download failed." if self.cancel else "The switch did not finish.")
+                self.progress.set("Benchmark failed." if self.bench_cancel else
+                                  "Download failed." if self.cancel else "The switch did not finish.")
                 messagebox.showerror("Claude Toggle", value, parent=self.root)
             elif kind == "finished":
                 self.cancel = None
+                self.bench_cancel = None
+                self.bench_button.configure(text="Benchmark running model")
                 self.set_busy(False)
                 self.check_status()
         self.root.after(150, self.poll_messages)
@@ -325,7 +384,7 @@ class App:
         self.messages.put(("status", (mode, server, state)))
 
     def check_status(self):
-        if not self.checking:
+        if not self.checking and self.bench_cancel is None:
             self.checking = True
             threading.Thread(target=self.read_status, daemon=True).start()
 
@@ -335,6 +394,8 @@ class App:
 
     def set_busy(self, busy):
         self.busy = busy
+        self.bench_button.configure(state="disabled" if self.sandbox or
+                                    (busy and self.bench_cancel is None) else "normal")
         self.update_plan()
         for button in self.controls:
             button.state(["disabled" if busy else "!disabled"])

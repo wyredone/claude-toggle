@@ -304,7 +304,8 @@ class System:
     def server_settings(self):
         return self.managed()[1]
 
-    def _get(self, path, proc, key=None):
+    @contextlib.contextmanager
+    def request(self, path, proc, key=None, payload=None):
         # Verify the peer of this exact connection before sending credentials.
         # HTTPConnection uses neither proxy settings nor automatic redirects.
         conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=3)
@@ -315,15 +316,24 @@ class System:
                        and c.raddr == client for c in psutil.net_connections("tcp")) or not proc.is_running():
                 raise ToggleError("Port 8080 does not belong to the expected local server.")
             headers = {"Authorization": f"Bearer {key}"} if key else {}
-            conn.request("GET", path, headers=headers)
+            if payload is None:
+                conn.request("GET", path, headers=headers)
+            else:
+                conn.sock.settimeout(90)
+                headers["Content-Type"] = "application/json"
+                conn.request("POST", path, json.dumps(payload).encode(), headers)
             response = conn.getresponse()
             if response.status == 503:
                 raise ConnectionError("Loading")
             if response.status != 200:
                 raise ToggleError(f"Local server returned HTTP {response.status} at {path}.")
-            return json.load(response)
+            yield response
         finally:
             conn.close()
+
+    def _get(self, path, proc, key=None):
+        with self.request(path, proc, key) as response:
+            return json.load(response)
 
     def server_status(self):
         proc, settings = self.managed()

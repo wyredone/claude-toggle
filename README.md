@@ -59,6 +59,14 @@ CLI preset names are `fast`, `coding`, `reasoning`, `balanced`, `quality`, `maxi
 
 Right-click the tray icon to show the window, switch using the window's current options, or exit. Both switches require confirmation. Closing the window exits the toggle.
 
+## Local speed benchmark
+
+Start a local model and wait for **Running**. Choose **Benchmark running model** while Claude is idle. The test uses the active server even if you have selected another preset in the dropdown. It leaves Claude Desktop open. Requests share the server with Claude and can temporarily delay other work.
+
+One 16-token warm-up precedes three 128-token generations through llama.cpp's native `/completion` endpoint. Each request uses the same synthetic prompt, greedy decoding and disabled prompt caching. The results show median prompt and generation throughput, elapsed time to first nonempty streamed text, and total request time. These are inference speed measurements. They do not measure chat quality or tool accuracy.
+
+**Open results CSV** opens `%LOCALAPPDATA%\ClaudeToggle\benchmarks.csv`. Each completed benchmark adds one row with model, device IDs, split, context, thinking setting and measurements. No prompt, output text or credentials are saved. **Stop benchmark** takes effect on the next stream event. Sandbox mode disables benchmarking.
+
 ## Checks and recovery
 
 - Before each switch the tool checks the package identity, executable, expected settings names in the installed app and configuration structure. These checks passed on 20.3155.2.0. Updates can still change behavior.

@@ -61,11 +61,19 @@ Right-click the tray icon to show the window, switch using the window's current 
 
 ## Local speed benchmark
 
-Start a local model and wait for **Running**. Choose **Benchmark running model** while Claude is idle. The test uses the active server even if you have selected another preset in the dropdown. It leaves Claude Desktop open. Requests share the server with Claude and can temporarily delay other work.
+Start a local model and wait for **Running**. Choose **Test running model** while Claude is idle. The test uses the active server even if you have selected another preset in the dropdown. It leaves Claude Desktop open. Requests share the server with Claude and can temporarily delay other work.
 
 One 16-token warm-up precedes three 128-token generations through llama.cpp's native `/completion` endpoint. Each request uses the same synthetic prompt, greedy decoding and disabled prompt caching. The results show median prompt and generation throughput, elapsed time to first nonempty streamed text, and total request time. These are inference speed measurements. They do not measure chat quality or tool accuracy.
 
-**Open results CSV** opens `%LOCALAPPDATA%\ClaudeToggle\benchmarks.csv`. Each completed benchmark adds one row with model, device IDs, split, context, thinking setting and measurements. No prompt, output text or credentials are saved. **Stop benchmark** takes effect on the next stream event. Sandbox mode disables benchmarking.
+**CSV** opens `%LOCALAPPDATA%\ClaudeToggle\benchmarks.csv`. Each completed benchmark adds one row with model, device IDs, split, context, thinking setting and measurements. No prompt, output text or credentials are saved. **Stop benchmark** takes effect on the next stream event. Sandbox mode disables benchmarking.
+
+### Compare installed models across GPUs
+
+Select **Test all GPUs** and confirm the detected presets. The batch tests each installed catalog file, including Existing Q3, on the RTX 3090, the Tesla P40, and both together. No downloads are started. Each combination uses the same 8K context, Q8 KV cache, one warm-up and three measured runs. Combined mode splits layers by available memory. Missing hardware, estimated VRAM shortfalls and failed runs appear without a rank. Select a row to see details.
+
+Wait for active requests to finish first. The batch temporarily stops the managed local server, tests each combination on a separate loopback port, then attempts to restore the original server settings even on cancellation. Claude Desktop stays open. **Stop benchmark** can take until the next stream event or timeout. Results already completed are kept.
+
+**Rankings** shows the latest batch, ordered by median generation tokens per second with lower first-text latency breaking ties. These are speed comparisons across different tokenizers, not model quality scores. The table is saved to `%LOCALAPPDATA%\ClaudeToggle\rankings.json` after each combination. Successful measurements also append to the CSV.
 
 ## Checks and recovery
 

@@ -172,7 +172,8 @@ FIND_CLAUDE = ("@(Get-Process -Name claude -ErrorAction SilentlyContinue | "
 class System:
     """Everything that touches processes, the registry or the network."""
 
-    def __init__(self, llm_dir=r"C:\LocalAI"):
+    def __init__(self, llm_dir=r"C:\LocalAI", port=8080):
+        self.port = port
         self.llm_dir = Path(llm_dir)
         self.script = self.llm_dir / "start-llm.cmd"
         self.key_file = self.llm_dir / "api-key.txt"
@@ -278,7 +279,7 @@ class System:
                 args = proc.cmdline()
                 if "--list-devices" in args:
                     continue
-                if "--port" in args and args[args.index("--port")+1] != "8080":
+                if (args[args.index("--port")+1] if "--port" in args else "8080") != str(self.port):
                     continue
                 path = Path(args[args.index("-m")+1])
                 preset = next((key for key in MODELS if models.model_path(self.llm_dir, key) == path), None)
@@ -308,13 +309,13 @@ class System:
     def request(self, path, proc, key=None, payload=None):
         # Verify the peer of this exact connection before sending credentials.
         # HTTPConnection uses neither proxy settings nor automatic redirects.
-        conn = http.client.HTTPConnection("127.0.0.1", 8080, timeout=3)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
         try:
             conn.connect()
             client = conn.sock.getsockname()
-            if not any(c.pid == proc.pid and c.laddr == ("127.0.0.1", 8080)
+            if not any(c.pid == proc.pid and c.laddr == ("127.0.0.1", self.port)
                        and c.raddr == client for c in psutil.net_connections("tcp")) or not proc.is_running():
-                raise ToggleError("Port 8080 does not belong to the expected local server.")
+                raise ToggleError(f"Port {self.port} does not belong to the expected local server.")
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             if payload is None:
                 conn.request("GET", path, headers=headers)
@@ -368,7 +369,7 @@ class System:
                    "-c", str(settings.context), "--device", settings.devices,
                    "-ngl", "99", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
                    "-np", "1", "--fit", "off", "--jinja", "--alias", MODEL_ALIAS,
-                   "--host", "127.0.0.1", "--port", "8080", "--api-key-file", str(self.key_file)]
+                   "--host", "127.0.0.1", "--port", str(self.port), "--api-key-file", str(self.key_file)]
         if settings.split:
             command.extend(["--split-mode", "layer", "--tensor-split", settings.split])
         if settings.fast:
@@ -393,9 +394,9 @@ class System:
             if running:
                 report("Restarting the local server...")
                 self.stop_server()
-            if any(c.laddr.port == 8080 and c.status == psutil.CONN_LISTEN
+            if any(c.laddr.port == self.port and c.status == psutil.CONN_LISTEN
                    for c in psutil.net_connections("tcp")):
-                raise ToggleError("Another program is already using port 8080.")
+                raise ToggleError(f"Another program is already using port {self.port}.")
             if request.devices != "legacy" and not request.split:
                 # Measure again after releasing the previous model's allocations.
                 size = models.model_path(self.llm_dir, request.preset).stat().st_size

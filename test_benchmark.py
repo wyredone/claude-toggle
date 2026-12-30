@@ -65,3 +65,97 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(core.ToggleError):
             self.execute()
         self.assertFalse(self.file.exists())
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        import models
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.config = core.ClaudeConfig(self.root)
+        self.system = Mock(llm_dir=self.root)
+        self.previous = core.Settings(32768, True, "fast", "CUDA1")
+        self.system.server_settings.side_effect = [self.previous, None]
+        self.cancel = threading.Event()
+        self.cards = [models.GPU("CUDA0", "Tesla P40", 24576, 23000),
+                      models.GPU("CUDA1", "NVIDIA GeForce RTX 3090", 24576, 23000),
+                      models.GPU("CUDA2", "RTX 4090", 24576, 23000)]
+        self.enterContext(patch("models.devices", return_value=self.cards))
+        self.enterContext(patch("models.installed", side_effect=lambda root, key: key in ("fast", "quality")))
+        for key in ("fast", "quality"):
+            path = models.model_path(self.root, key)
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        self.enterContext(patch("benchmark.isolated_server",
+                                side_effect=lambda system, req, cancel: contextlib.nullcontext(req)))
+        self.measured = []
+
+        def measure(req, destination, report, cancel):
+            self.measured.append(req)
+            return dict(generation_tps=30 if req.split else 20,
+                        first_text_ms=40 if req.devices == "CUDA1" else 80)
+
+        self.measure = self.enterContext(patch("benchmark.measure", side_effect=measure))
+
+    def execute(self):
+        return benchmark.batch(self.config, self.system, self.root / "results.csv",
+                               lambda _: None, self.cancel, lambda rows: None)
+
+    def test_full_matrix_and_ranking(self):
+        rows = self.execute()
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([r["gpu"] for r in rows[:4]], ["3090 + P40"]*2 + ["RTX 3090"]*2)
+        self.assertEqual([s.devices for s in self.measured[:3]], ["CUDA1", "CUDA0", "CUDA1,CUDA0"])
+        self.assertTrue(all(s.context == 8192 for s in self.measured))
+        self.assertEqual(json.loads((self.root / "rankings.json").read_text()), rows)
+        self.system.ensure_server.assert_called_once_with(self.previous, unittest.mock.ANY)
+
+    def test_missing_gpu_and_failed_load(self):
+        self.cards.pop(0)
+        self.measure.side_effect = [core.ToggleError("load"), dict(generation_tps=22, first_text_ms=15)]
+        rows = self.execute()
+        self.assertEqual(sum(r["status"].startswith("Skipped") for r in rows), 4)
+        self.assertEqual(rows[0]["generation_tps"], 22)
+        self.assertTrue(any("Failed" in r["status"] for r in rows))
+
+    def test_cancel_restores(self):
+        self.measure.side_effect = lambda *args: self.cancel.set()
+        self.assertEqual(self.execute(), [])
+        self.system.ensure_server.assert_called_once()
+        self.assertFalse((self.root / "rankings.json").exists())
+
+    def test_no_cards_leaves_server_alone(self):
+        self.cards.clear()
+        with self.assertRaises(core.ToggleError):
+            self.execute()
+        self.system.stop_server.assert_not_called()
+
+    def test_low_memory_and_no_previous_server(self):
+        self.system.server_settings.side_effect = [None]
+        self.cards[0] = self.cards[0]._replace(free=500)
+        rows = self.execute()
+        self.assertEqual(sum("generation_tps" in row for row in rows), 2)
+        self.system.ensure_server.assert_not_called()
+        self.system.stop_server.assert_not_called()
+
+class IsolationTests(unittest.TestCase):
+    def test_isolated_server_port_and_cleanup(self):
+        from unittest.mock import patch
+        self.system = core.System()
+        self.previous = core.Settings(8192, False, "fast", "CUDA0")
+        self.cancel = threading.Event()
+        child = Mock(pid=123)
+        child.poll.return_value = None
+        with patch("benchmark.subprocess.Popen", return_value=child) as launch, patch.object(
+                core.System, "managed", return_value=(Mock(pid=123), self.previous)), patch.object(
+                core.System, "server_status", return_value=("ready", self.previous.context)):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with benchmark.isolated_server(self.system, self.previous, self.cancel) as server:
+                    command = launch.call_args.args[0]
+                    self.assertNotEqual(server.port, 8080)
+                    self.assertEqual(command[command.index("--port")+1], str(server.port))
+                    raise RuntimeError("interrupted")
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once()

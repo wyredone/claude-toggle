@@ -2,6 +2,7 @@
 
 Run with --sandbox FOLDER to try the buttons without touching Claude or the server.
 """
+import json
 import os
 from pathlib import Path
 from PIL import Image, ImageTk
@@ -32,6 +33,7 @@ class App:
         self.root, self.config, self.system = root, config, system
         self.sandbox = sandbox
         self.gpus = []
+        self.board = None
         self.bench_cancel = None
         self.history = Path(os.environ["LOCALAPPDATA"]) / "ClaudeToggle" / "benchmarks.csv"
         self.cancel = None
@@ -173,16 +175,24 @@ class App:
 
         tools = tk.Frame(frame, bg=BASE)
         tools.grid(row=4, column=0, sticky="ew", pady=(0, 12))
-        self.bench_button = tk.Button(tools, text="Benchmark running model", bg=LINE,
+        self.bench_button = tk.Button(tools, text="Test running model", bg=LINE,
                 fg=MINT, activebackground=PANEL, activeforeground=WHITE, relief="flat",
                 font=("Segoe UI", 10, "bold"), cursor="hand2", padx=12, pady=5,
                 command=self.benchmark, state="disabled" if sandbox else "normal")
         self.bench_button.pack(side="left")
-        self.history_button = tk.Button(tools, text="Open results CSV", bg=BASE, fg=MUTED,
+        self.history_button = tk.Button(tools, text="CSV", bg=BASE, fg=MUTED,
                 activebackground=PANEL, activeforeground=WHITE, relief="flat", cursor="hand2",
                 font=("Segoe UI", 9), command=self.open_history,
                 state="normal" if not sandbox and self.history.exists() else "disabled")
         self.history_button.pack(side="right")
+        self.batch_button = tk.Button(tools, text="Test all GPUs", bg=LINE, fg=MINT,
+                activebackground=PANEL, activeforeground=WHITE, relief="flat", padx=10, pady=5,
+                font=("Segoe UI", 10, "bold"), cursor="hand2", command=self.batch,
+                state="disabled" if sandbox else "normal")
+        self.batch_button.pack(side="left", padx=6)
+        tk.Button(tools, text="Rankings", bg=BASE, fg=MUTED, activebackground=PANEL,
+                  activeforeground=WHITE, relief="flat", cursor="hand2", font=("Segoe UI", 9),
+                  command=self.rankings, state="disabled" if sandbox else "normal").pack(side="left")
         self.progress = tk.StringVar(value="Switching closes and reopens Claude Desktop.")
         footer = tk.Frame(frame, bg=BASE)
         footer.grid(row=5, column=0, sticky="ew")
@@ -243,6 +253,94 @@ class App:
         self.cancel = threading.Event()
         self.download_btn.configure(text="Pause", state="normal")
         self.run(lambda report: models.download(self.system.llm_dir, key, report, self.cancel))
+
+    def rankings(self, rows=None):
+        if rows is None:
+            try:
+                rows = json.loads(self.history.with_name("rankings.json").read_text(encoding="utf8"))
+            except FileNotFoundError:
+                rows = []
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Rankings", str(exc), parent=self.root)
+                return
+        if self.board is None or not self.board.winfo_exists():
+            win = self.board = tk.Toplevel(self.root, bg=BASE, padx=16, pady=14)
+            win.title("Claude Toggle  ·  GPU rankings")
+            tk.Label(win, text="Local speed rankings", bg=BASE, fg=WHITE,
+                     font=("Segoe UI", 16, "bold")).pack(anchor="w")
+            tk.Label(win, text="8K context   ·   Median of 3 runs   ·   Higher generation speed wins",
+                     bg=BASE, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(3, 12))
+            style = ttk.Style(win)
+            style.configure("Scores.Treeview", background=PANEL, fieldbackground=PANEL,
+                            foreground=WHITE, rowheight=27, font=("Segoe UI", 10))
+            style.configure("Scores.Treeview.Heading", background=LINE, foreground=WHITE)
+            columns = ("Rank", "Model", "GPU", "Gen tok/s", "Prompt tok/s", "First text ms", "Status")
+            self.scores = ttk.Treeview(win, columns=columns, show="headings", height=12,
+                                       style="Scores.Treeview", selectmode="browse")
+            for name, width in zip(columns, (50, 205, 106, 88, 108, 100, 95)):
+                self.scores.heading(name, text=name)
+                self.scores.column(name, width=width, anchor="center")
+            scroll = ttk.Scrollbar(win, command=self.scores.yview)
+            self.scores.configure(yscrollcommand=scroll.set)
+            self.stop_batch = tk.Button(win, text="Stop benchmark", command=self.benchmark,
+                                        bg=LINE, fg=WHITE, relief="flat", padx=10, pady=4)
+            self.stop_batch.pack(side="bottom", anchor="e", pady=(8, 0))
+            self.detail = tk.StringVar()
+            tk.Label(win, textvariable=self.detail, bg=BASE, fg=MUTED, wraplength=730,
+                     justify="left").pack(side="bottom", anchor="w", pady=(10, 0))
+            scroll.pack(side="right", fill="y")
+            self.scores.pack(fill="both", expand=True)
+            self.scores.tag_configure("winner", foreground=MINT)
+            self.scores.tag_configure("other", foreground=CORAL)
+            self.scores.bind("<<TreeviewSelect>>", self.score_detail)
+        self.stop_batch.configure(state="normal" if self.bench_cancel else "disabled")
+        self.score_rows = rows
+        self.scores.delete(*self.scores.get_children())
+        for i, row in enumerate(rows):
+            done = "generation_tps" in row
+            tag = "winner" if done and i == 0 else "other" if not done else "normal"
+            self.scores.insert("", "end", iid=str(i), tags=(tag,), values=(
+                i+1 if done else "—", row["model"], row["gpu"], row.get("generation_tps", "—"),
+                row.get("prompt_tps", "—"), row.get("first_text_ms", "—"), row["status"].split(":")[0]))
+        self.detail.set("Select a row for details." if rows else "Use Test all GPUs to build the rankings.")
+        self.board.lift()
+
+    def score_detail(self, event):
+        selection = self.scores.selection()
+        if selection:
+            row = self.score_rows[int(selection[0])]
+            self.detail.set(row["status"] if "utc" not in row else
+                            f"{row['utc']}   ·   {row['devices']}   ·   {row['elapsed_s']} s per request")
+
+    def batch(self):
+        if self.busy or self.sandbox:
+            return
+        presets = [m["title"] for k, m in models.MODELS.items()
+                   if models.installed(self.system.llm_dir, k)]
+        if not presets:
+            messagebox.showinfo("GPU benchmark", "Download a recommended model first.", parent=self.root)
+            return
+        if not messagebox.askokcancel("Benchmark all installed presets",
+                f"{', '.join(presets)}\n\nTest each on RTX 3090, P40 and both GPUs at 8K context "
+                f"({len(presets)*3} combinations). This may take a while.\n\n"
+                "Local requests will be interrupted. Wait for active tasks to finish. "
+                "The previous server will be restored afterward. Claude Desktop stays open.",
+                parent=self.root):
+            return
+        self.bench_cancel = threading.Event()
+        self.bench_button.configure(text="Stop benchmark")
+        if self.board is not None and not self.board.winfo_exists():
+            self.board = None
+        self.progress.set("Checking installed models and CUDA devices...")
+
+        def task(report):
+            rows = benchmark.batch(self.config, self.system, self.history, report, self.bench_cancel,
+                                    lambda data: self.messages.put(("rankings", data)))
+            count = sum("generation_tps" in row for row in rows)
+            state = "Stopped" if self.bench_cancel.is_set() else "Finished"
+            report(f"{state}  ·  {count} ranked  ·  {len(rows)-count} skipped or failed")
+
+        self.run(task)
 
     def open_history(self):
         try:
@@ -339,6 +437,11 @@ class App:
                 self.checking = False
                 if self.tray:
                     self.tray.title = f"{self.root.title()} - {value[0]} - {value[1]}"
+            elif kind == "rankings":
+                if self.history.exists():
+                    self.history_button.configure(state="normal")
+                if self.board is None or self.board.winfo_exists():
+                    self.rankings(value)
             elif kind == "benchmark":
                 self.history_button.configure(state="normal")
                 self.progress.set(f"{value['model']}  ·  {value['generation_tps']} tokens/s")
@@ -358,7 +461,7 @@ class App:
             elif kind == "finished":
                 self.cancel = None
                 self.bench_cancel = None
-                self.bench_button.configure(text="Benchmark running model")
+                self.bench_button.configure(text="Test running model")
                 self.set_busy(False)
                 self.check_status()
         self.root.after(150, self.poll_messages)
@@ -394,6 +497,9 @@ class App:
 
     def set_busy(self, busy):
         self.busy = busy
+        if self.board is not None and self.board.winfo_exists():
+            self.stop_batch.configure(state="normal" if self.bench_cancel else "disabled")
+        self.batch_button.configure(state="disabled" if busy or self.sandbox else "normal")
         self.bench_button.configure(state="disabled" if self.sandbox or
                                     (busy and self.bench_cancel is None) else "normal")
         self.update_plan()

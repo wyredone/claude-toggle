@@ -103,6 +103,22 @@ class BatchTests(unittest.TestCase):
         return benchmark.batch(self.config, self.system, self.root / "results.csv",
                                lambda _: None, self.cancel, lambda rows: None)
 
+    def test_fastest_available(self):
+        import models
+        row = dict(model=models.MODELS["fast"]["label"], status="Complete", context=8192,
+                   thinking_off=False, generation_tps=50, first_text_ms=20, gpu="RTX 3090")
+        rows = [row, dict(row, gpu="3090 + P40", first_text_ms=10),
+                dict(row, generation_tps=100, status="Failed"),
+                dict(row, generation_tps=200, model=models.MODELS["coding"]["label"])]
+        key, best = benchmark.fastest(rows, self.root, self.cards)
+        self.assertEqual(key, "fast")
+        self.assertEqual(best["gpu"], "3090 + P40")
+        plan = models.plan(core.Settings(8192, False, key, best["gpu"]), self.cards, 1000)
+        self.assertEqual(plan.devices, "CUDA1,CUDA0")
+        self.assertEqual(benchmark.fastest(rows, self.root, self.cards[1:])[1], row)
+        with self.assertRaises(core.ToggleError):
+            benchmark.fastest(rows, self.root, [])
+
     def test_full_matrix_and_ranking(self):
         rows = self.execute()
         self.assertEqual(len(rows), 6)

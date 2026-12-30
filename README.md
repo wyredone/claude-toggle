@@ -75,6 +75,10 @@ Wait for active requests to finish first. The batch temporarily stops the manage
 
 **Rankings** shows the latest batch, ordered by median generation tokens per second with lower first-text latency breaking ties. These are speed comparisons across different tokenizers, not model quality scores. The table is saved to `%LOCALAPPDATA%\ClaudeToggle\rankings.json` after each combination. Successful measurements also append to the CSV.
 
+### Select the fastest available setup
+
+Open **Rankings** and click **Use fastest**. The app selects the highest median generation speed among completed results with an installed model and detected GPUs. Lower first-text latency breaks ties. It selects the tested 8K context and restores the default thinking setting. Check the VRAM estimate, then click **Use Local LLM** to switch. The layer split is recalculated using free VRAM at launch. This ranks speed only.
+
 ## Checks and recovery
 
 - Before each switch the tool checks the package identity, executable, expected settings names in the installed app and configuration structure. These checks passed on 20.3155.2.0. Updates can still change behavior.

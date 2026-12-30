@@ -541,7 +541,7 @@ def switch(config, system, target, settings, stop_server, report):
 
 def switch_to_local(config, system, context, fast, report, preset="legacy", gpu="auto"):
     import re
-    if gpu not in ("auto", "all") and not re.fullmatch(r"CUDA[0-9]+", gpu):
+    if gpu not in ("auto", "all", *dict(models.targets([]))) and not re.fullmatch(r"CUDA[0-9]+", gpu):
         raise ToggleError("Choose auto, all or a CUDA device such as CUDA0.")
     if preset not in MODELS or context not in (0, *models.CONTEXTS):
         raise ToggleError("Unknown preset or context.")

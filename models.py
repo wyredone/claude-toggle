@@ -40,6 +40,15 @@ def devices(exe):
             re.findall(pattern, result.stdout + "\n" + result.stderr, re.M)]
 
 
+def targets(cards):
+    selected = []
+    for name, pattern in (("RTX 3090", r"\bRTX\s+3090\b(?!\s+Ti\b)"), ("P40", r"\bP40\b")):
+        card = next((c for c in cards if re.search(pattern, c.name, re.I)), None)
+        selected.append((name, [card] if card else []))
+    both = selected[0][1] + selected[1][1]
+    return selected + [("3090 + P40", both if len(both) == 2 else [])]
+
+
 def plan(request, gpus, size):
     """Estimate a Q8 KV cache and leave headroom for compute buffers per GPU."""
     model = MODELS[request.preset]
@@ -48,7 +57,12 @@ def plan(request, gpus, size):
     if request.context and request.context not in CONTEXTS:
         raise ValueError("Unsupported context size.")
     ordered = sorted(gpus, key=lambda g: ("3090" in g.name, g.free), reverse=True)
-    if request.devices == "auto":
+    if request.devices in dict(targets(gpus)):
+        group = dict(targets(gpus))[request.devices]
+        if not group:
+            raise ValueError("The benchmark GPU configuration is no longer available.")
+        groups = [group]
+    elif request.devices == "auto":
         groups = [[g] for g in ordered] + ([ordered] if len(ordered) > 1 else [])
     elif request.devices == "all":
         if len(ordered) < 2:

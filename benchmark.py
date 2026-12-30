@@ -87,13 +87,29 @@ def ranked(rows):
     return sorted(rows, key=lambda r: (-r.get("generation_tps", 0), r.get("first_text_ms", 0)))
 
 
-def targets(cards):
-    selected = []
-    for name, pattern in (("RTX 3090", r"\bRTX\s+3090\b(?!\s+Ti\b)"), ("P40", r"\bP40\b")):
-        card = next((c for c in cards if re.search(pattern, c.name, re.I)), None)
-        selected.append((name, [card] if card else []))
-    both = selected[0][1] + selected[1][1]
-    return selected + [("3090 + P40", both if len(both) == 2 else [])]
+targets = models.targets
+
+
+def fastest(rows, root, cards):
+    """Pick only completed, comparable measurements with hardware still present."""
+    groups = dict(targets(cards))
+    catalog = {m["label"]: key for key, m in models.MODELS.items()}
+    eligible = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") != "Complete":
+            continue
+        if row.get("context") != 8192 or row.get("thinking_off") is not False:
+            continue
+        metrics = (row.get("generation_tps"), row.get("first_text_ms"))
+        if not all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in metrics):
+            continue
+        key = catalog.get(str(row.get("model")))
+        if key and groups.get(str(row.get("gpu"))) and models.installed(root, key):
+            eligible.append(row)
+    if not eligible:
+        raise core.ToggleError("No matching result. Check installed models and CUDA devices, then run Test all GPUs.")
+    winner = ranked(eligible)[0]
+    return catalog[winner["model"]], winner
 
 
 @contextlib.contextmanager

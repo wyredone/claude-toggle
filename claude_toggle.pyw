@@ -208,6 +208,8 @@ class App:
     def selection(self):
         key = next(k for k, name in PRESETS.items() if name == self.preset.get())
         gpu = {"Auto": "auto", "All GPUs": "all"}.get(self.gpu.get(), self.gpu.get().split()[0])
+        if self.gpu.get() in dict(models.targets([])):
+            gpu = self.gpu.get()
         return key, gpu, CONTEXTS[self.context.get()]
 
     def update_plan(self, event=None):
@@ -254,6 +256,24 @@ class App:
         self.download_btn.configure(text="Pause", state="normal")
         self.run(lambda report: models.download(self.system.llm_dir, key, report, self.cancel))
 
+    def select_fastest(self):
+        if self.busy or self.sandbox:
+            return
+        try:
+            key, row = benchmark.fastest(self.score_rows, self.system.llm_dir, self.gpus)
+        except (core.ToggleError, OSError) as exc:
+            messagebox.showinfo("Use fastest", str(exc), parent=self.board)
+            return
+        self.preset.set(PRESETS[key])
+        self.gpu.set(row["gpu"])
+        self.context.set("8K")
+        self.fast.set(False)
+        self.update_plan()
+        self.progress.set(f"Fastest available: {row['gpu']} at {row['generation_tps']} tokens/s. "
+                          "Choose Use Local LLM to switch.")
+        self.board.destroy()
+        self.show()
+
     def rankings(self, rows=None):
         if rows is None:
             try:
@@ -282,6 +302,9 @@ class App:
                 self.scores.column(name, width=width, anchor="center")
             scroll = ttk.Scrollbar(win, command=self.scores.yview)
             self.scores.configure(yscrollcommand=scroll.set)
+            self.best_button = tk.Button(win, text="Use fastest", command=self.select_fastest,
+                                         bg=MINT, fg=BASE, relief="flat", padx=12, pady=5)
+            self.best_button.pack(side="bottom", anchor="e", pady=(6, 0))
             self.stop_batch = tk.Button(win, text="Stop benchmark", command=self.benchmark,
                                         bg=LINE, fg=WHITE, relief="flat", padx=10, pady=4)
             self.stop_batch.pack(side="bottom", anchor="e", pady=(8, 0))
@@ -295,6 +318,7 @@ class App:
             self.scores.bind("<<TreeviewSelect>>", self.score_detail)
         self.stop_batch.configure(state="normal" if self.bench_cancel else "disabled")
         self.score_rows = rows
+        self.best_button.configure(state="disabled" if self.busy or not rows else "normal")
         self.scores.delete(*self.scores.get_children())
         for i, row in enumerate(rows):
             done = "generation_tps" in row
@@ -421,6 +445,8 @@ class App:
             elif kind == "gpus":
                 self.gpus = value
                 choices = ["Auto", "All GPUs"] + [f"{g.device}  {g.name}" for g in value]
+                if self.gpu.get() in dict(models.targets([])):
+                    choices.append(self.gpu.get())
                 self.gpu_picker.configure(values=choices)
                 self.vram.configure(text="\n".join(
                     f"{g.device}  {g.name}    {g.free/1024:.1f} / {g.total/1024:.1f} GiB free"
@@ -499,6 +525,7 @@ class App:
         self.busy = busy
         if self.board is not None and self.board.winfo_exists():
             self.stop_batch.configure(state="normal" if self.bench_cancel else "disabled")
+            self.best_button.configure(state="disabled" if busy or not self.score_rows else "normal")
         self.batch_button.configure(state="disabled" if busy or self.sandbox else "normal")
         self.bench_button.configure(state="disabled" if self.sandbox or
                                     (busy and self.bench_cancel is None) else "normal")
